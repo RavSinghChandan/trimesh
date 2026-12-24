@@ -97,6 +97,61 @@ def test_inertia_basic():
     assert tf_test.max() < 1e-6
 
 
+def test_mass_stability():
+    """
+    Scaled, rotated and translated meshes keep volume, center of mass
+    and inertia within 100x the rounding of their moved vertices.
+    """
+    tf = g.trimesh.transformations
+    cases = [(1e-20, 0.0), (1e20, 0.0), (1.0, 1e5), (1.0, 1e10)]
+    random = g.np.random.default_rng(0)
+    errors, floors = [], []
+    for mesh in g.get_meshes():
+        if not mesh.is_volume:
+            continue
+        for _ in range(15):
+            for scale, translate in cases:
+                rotation = tf.random_rotation_matrix(random.random(3))[:3, :3]
+                translation = (random.random(3) - 0.5) * 2 * translate
+                vertices = mesh.vertices @ (rotation.T * scale) + translation
+                moved = g.trimesh.triangles.mass_properties(vertices[mesh.faces])
+
+                # relative rounding of the input and moved vertices
+                floor = g.np.spacing(g.np.abs(vertices).max()) / (mesh.scale * scale)
+                floor += g.np.spacing(g.np.abs(mesh.vertices).max()) / mesh.scale
+                center_mass = (moved.center_mass - translation) @ rotation / scale
+                inertia = rotation.T @ moved.inertia @ rotation / scale**5
+                errors.append(
+                    [
+                        abs(moved.volume / scale**3 / mesh.volume - 1),
+                        g.np.linalg.norm(center_mass - mesh.center_mass) / mesh.scale,
+                        g.np.linalg.norm(inertia - mesh.moment_inertia)
+                        / g.np.linalg.norm(mesh.moment_inertia),
+                    ]
+                )
+                floors.append(floor)
+
+    # (case, samples, quantity) relative error of volume, center of mass, inertia
+    errors = g.np.reshape(errors, (-1, len(cases), 3)).transpose(1, 0, 2)
+    floors = g.np.reshape(floors, (-1, len(cases), 1)).transpose(1, 0, 2)
+    ratios = errors / floors
+    columns = [
+        f"{q} {s} %" for s in ["p50", "max"] for q in ["volume", "center", "inertia"]
+    ]
+    print(
+        f"\n{'scale':>8}{'translate':>10}"
+        + "".join(f"{c:>15}" for c in [*columns, "floor max %"])
+    )
+    for (scale, translate), error, floor in zip(cases, errors * 100, floors * 100):
+        values = [*g.np.median(error, axis=0), *error.max(axis=0), floor.max()]
+        print(f"{scale:8.0e}{translate:10.0e}" + "".join(f"{v:15.1e}" for v in values))
+
+    # every error within 100x the rounding already in the moved vertices
+    assert ratios.shape[1] > 500
+    assert g.np.isfinite(ratios).all()
+    assert ratios.max() < 100.0, ratios.max(axis=(0, 1))
+
+
 def test_primitives():
     primitives = [
         g.trimesh.primitives.Cylinder(height=5),
@@ -427,6 +482,31 @@ def test_scene():
     # the two methods should return essentially identical results
     assert g.np.abs(diff).max() < 1e-3
 
+    # instances which scale, mirror or shear change the mass properties
+    # of their geometry so check against the same scene as a single mesh
+    mesh = g.get_mesh("featuretype.STL")
+    mesh.density = 2.5
+    pose = g.tf.rotation_matrix(1.0, [0, 1, 1], [5, 4, 3])
+    for matrix in [
+        g.tf.translation_matrix([1, 2, 3]),
+        g.tf.rotation_matrix(1.0, [1, 2, 3], [3, 2, 1]),
+        g.np.diag([2.0, 3.0, 0.5, 1.0]),
+        g.tf.reflection_matrix([1, 0, 0], [1, 1, 0]),
+        g.tf.shear_matrix(0.5, [1, 0, 0], [0, 0, 1], [0, 1, 0]),
+    ]:
+        s = g.trimesh.Scene(mesh)
+        s.add_geometry(mesh, transform=matrix)
+        ms = s.to_mesh()
+        ms.density = mesh.density
+        assert g.np.allclose(s.volume, ms.volume)
+        assert g.np.allclose(s.center_mass, ms.center_mass)
+        assert g.np.allclose(s.moment_inertia, ms.moment_inertia)
+        assert g.np.allclose(s.moment_inertia_frame(pose), ms.moment_inertia_frame(pose))
+        # the default frame is the scene base frame
+        assert g.np.allclose(
+            g.trimesh.inertia.scene_inertia(s), ms.moment_inertia_frame(g.np.eye(4))
+        )
+
 
 def test_points_inertia():
     # function we're testing
@@ -538,6 +618,22 @@ def test_mass_against_solidworks():
                 assert g.np.isclose(mesh.area, truth[key], atol=1e-2)
             elif key in dir(calc):
                 assert g.np.allclose(calc[key], truth[key], atol=1e-2)
+
+
+def test_empty_mass_properties():
+    # an empty mesh has zero mass properties so it adds nothing to a scene
+    props = g.trimesh.Trimesh().mass_properties
+    for value in (props.mass, props.volume, props.center_mass, props.inertia):
+        assert g.np.allclose(value, 0.0)
+    box = g.trimesh.creation.box(extents=[1, 2, 3])
+    box.apply_translation([1, 2, 3])
+    truth = g.trimesh.Scene(box)
+    scene = g.trimesh.Scene(box)
+    scene.add_geometry(
+        g.trimesh.Trimesh(), transform=g.trimesh.transformations.random_rotation_matrix()
+    )
+    for prop in ("center_mass", "moment_inertia", "volume"):
+        assert g.np.allclose(getattr(scene, prop), getattr(truth, prop)), prop
 
 
 if __name__ == "__main__":

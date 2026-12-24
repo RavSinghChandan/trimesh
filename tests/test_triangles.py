@@ -110,6 +110,14 @@ class TrianglesTest(g.unittest.TestCase):
 
         assert g.np.dot(diff_dists, diff_dists) < g.tol.merge
 
+    def test_closest_small_triangle(self):
+        triangles = g.np.array([[[0.0, 0.0, 0.0], [1e-4, 0.0, 0.0], [0.0, 1e-4, 0.0]]])
+        points = g.np.array([[3e-5, 3e-5, 0.0]])
+
+        closest = g.trimesh.triangles.closest_point(triangles, points)
+
+        g.np.testing.assert_allclose(closest, points, atol=1e-15)
+
     def test_closest_degenerate(self):
         # Degenerate faces reduce to a segment or a single point.
         triangles = g.np.array(
@@ -150,6 +158,24 @@ class TrianglesTest(g.unittest.TestCase):
         with g.np.errstate(divide="raise", invalid="raise"):
             closest = g.trimesh.triangles.closest_point(triangles, points)
         g.np.testing.assert_allclose(closest, expected)
+
+        # a collinear triangle with three distinct vertices is the
+        # segment between its extremes: check on an integer lattice
+        with g.RandomSeed() as rng:
+            origin = rng.integers(-50, 50, (10000, 3)).astype(g.np.float64)
+            vector = rng.integers(1, 10, (10000, 3)).astype(g.np.float64)
+            # three distinct positions along each line in a random order
+            along = rng.integers(1, 10, (10000, 3)).cumsum(axis=1)
+            along = rng.permuted(along, axis=1).astype(g.np.float64)
+            points = rng.uniform(-80, 80, (10000, 3))
+        triangles = origin[:, None, :] + along[:, :, None] * vector[:, None, :]
+        # project onto the line then clip to the extreme vertices
+        nearest = ((points - origin) * vector).sum(axis=1) / (vector**2).sum(axis=1)
+        nearest = g.np.clip(nearest, along.min(axis=1), along.max(axis=1))
+        expected = origin + nearest[:, None] * vector
+        for scale in [1e-6, 1.0, 1e6]:
+            closest = g.trimesh.triangles.closest_point(triangles * scale, points * scale)
+            assert g.np.allclose(closest / scale, expected)
 
     def test_degenerate(self):
         tri = [

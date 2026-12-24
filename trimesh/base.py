@@ -693,7 +693,7 @@ class Trimesh(Geometry3D):
         self._cache.delete("mass_properties")
 
     @property
-    def volume(self) -> float64:
+    def volume(self) -> float:
         """
         Volume of the current mesh calculated using a surface
         integral. If the current mesh isn't watertight this is
@@ -707,7 +707,7 @@ class Trimesh(Geometry3D):
         return self.mass_properties.volume
 
     @property
-    def mass(self) -> float64:
+    def mass(self) -> float:
         """
         Mass of the current mesh, based on specified density and
         volume. If the current mesh isn't watertight this is garbage.
@@ -1194,7 +1194,8 @@ class Trimesh(Geometry3D):
         inverse: ArrayLike | None = None,
     ) -> None:
         """
-        Update vertices with a mask.
+        Update vertices with a mask. With a boolean mask and no
+        explicit inverse, discard faces that reference removed vertices.
 
         Parameters
         ------------
@@ -1220,6 +1221,8 @@ class Trimesh(Geometry3D):
             inverse = np.zeros(len(self.vertices), dtype=int64)
             if mask.dtype.kind == "b":
                 inverse[mask] = np.arange(mask.sum())
+                if util.is_shape(self.faces, (-1, 3)):
+                    self.update_faces(mask[self.faces].all(axis=1))
             elif mask.dtype.kind == "i":
                 inverse[mask] = np.arange(len(mask))
             else:
@@ -1391,11 +1394,6 @@ class Trimesh(Geometry3D):
         if util.is_shape(self.vertices, (-1, 3)):
             # (len(self.vertices), ) bool, mask for vertices
             vertex_mask = np.isfinite(self.vertices).all(axis=1)
-            if util.is_shape(self.faces, (-1, 3)) and not vertex_mask.all():
-                # drop faces touching a removed vertex before reindexing
-                # maps them to a degenerate triangle, #2445 — empty faces
-                # and all-true masks early-return inside `update_faces`
-                self.update_faces(vertex_mask[self.faces].all(axis=1))
             self.update_vertices(vertex_mask)
 
     def unique_faces(self) -> NDArray[np.bool_]:

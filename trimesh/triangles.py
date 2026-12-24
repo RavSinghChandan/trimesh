@@ -241,14 +241,35 @@ def mass_properties(
     info : dict
       Mass properties
     """
-    triangles = np.asanyarray(triangles, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.float64)
     if not util.is_shape(triangles, (-1, 3, 3)):
         raise ValueError("Triangles must be (n, 3, 3)!")
-
-    if crosses is None:
-        crosses = cross(triangles)
     if density is None:
         density = 1.0
+    if len(triangles) == 0:
+        # empty meshes have zero mass so they add nothing to scene sums
+        return MassProperties(
+            density=density,
+            mass=0.0,
+            volume=0.0,
+            center_mass=np.zeros(3),
+            inertia=np.zeros((3, 3)),
+        )
+
+    # we are going to offset to a local translation
+    # so if this input set is transformed far from the
+    # origin we don't get catastrophic cancellation
+    # this should be good for scales up to 1e60
+    offset = np.zeros(3)
+    if center_mass is None:
+        # use a sampling-based approach to find an offset for
+        # stability that is the center of the AABB of 10 triangles
+        # in the mesh, so we don't eat an expensive giant `mean`
+        sample = triangles[:: len(triangles) // 10 + 1].reshape((-1, 3))
+        offset = (sample.min(axis=0) + sample.max(axis=0)) / 2.0
+        triangles = triangles - offset
+    if crosses is None:
+        crosses = cross(triangles)
 
     # these are the subexpressions of the integral
     # this is equvilant but 7x faster than triangles.sum(axis=1)
@@ -259,19 +280,9 @@ def mass_properties(
 
     # for the x coordinates of every triangle
     # triangles[:,:,0] will give rows like [[x0, x1, x2], ...]
-    f2 = (
-        triangles[:, 0, :] ** 2
-        + triangles[:, 1, :] ** 2
-        + triangles[:, 0, :] * triangles[:, 1, :]
-        + triangles[:, 2, :] * f1
-    )
-    f3 = (
-        (triangles[:, 0, :] ** 3)
-        + (triangles[:, 0, :] ** 2) * (triangles[:, 1, :])
-        + (triangles[:, 0, :]) * (triangles[:, 1, :] ** 2)
-        + (triangles[:, 1, :] ** 3)
-        + (triangles[:, 2, :] * f2)
-    )
+    squares = triangles[:, 0, :] ** 2 + triangles[:, 1, :] ** 2
+    f2 = squares + triangles[:, 0, :] * triangles[:, 1, :] + triangles[:, 2, :] * f1
+    f3 = (triangles[:, 0, :] + triangles[:, 1, :]) * squares + triangles[:, 2, :] * f2
     g0 = f2 + (triangles[:, 0, :] + f1) * triangles[:, 0, :]
     g1 = f2 + (triangles[:, 1, :] + f1) * triangles[:, 1, :]
     g2 = f2 + (triangles[:, 2, :] + f1) * triangles[:, 2, :]
@@ -305,7 +316,7 @@ def mass_properties(
         density=density,
         mass=density * volume,
         volume=volume,
-        center_mass=center_mass,
+        center_mass=center_mass + offset,
     )
 
     if skip_inertia:
@@ -636,26 +647,10 @@ def closest_point(triangles, points):
     d2 = np.dot(ac * ap, ones)
 
     # is the point at A
-    is_a = np.logical_and(d1 < tol.zero, d2 < tol.zero)
-    if any(is_a):
+    is_a = np.logical_and(d1 <= 0.0, d2 <= 0.0)
+    if is_a.any():
         result[is_a] = a[is_a]
         remain[is_a] = False
-
-    # When A and B coincide the triangle is the segment AC (or a point).
-    # Handle these before the AB projection, whose denominator is |AB|**2.
-    collapsed_ab = np.all(ab == 0.0, axis=1)
-    if collapsed_ab.any():
-        segment = ac[collapsed_ab]
-        length_squared = np.sum(segment**2, axis=1)
-        factor = np.zeros(len(segment), dtype=np.float64)
-        np.divide(
-            np.sum(ap[collapsed_ab] * segment, axis=1),
-            length_squared,
-            out=factor,
-            where=length_squared > 0,
-        )
-        result[collapsed_ab] = a[collapsed_ab] + np.clip(factor, 0, 1)[:, None] * segment
-        remain[collapsed_ab] = False
 
     # check if P in vertex region outside B
     bp = points - b
@@ -663,15 +658,15 @@ def closest_point(triangles, points):
     d4 = np.dot(ac * bp, ones)
 
     # do the logic check
-    is_b = (d3 > -tol.zero) & (d4 <= d3) & remain
-    if any(is_b):
+    is_b = (d3 >= 0.0) & (d4 <= d3) & remain
+    if is_b.any():
         result[is_b] = b[is_b]
         remain[is_b] = False
 
     # check if P in edge region of AB, if so return projection of P onto A
     vc = (d1 * d4) - (d3 * d2)
-    is_ab = (vc < tol.zero) & (d1 > -tol.zero) & (d3 < tol.zero) & remain
-    if any(is_ab):
+    is_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 < 0.0) & remain
+    if is_ab.any():
         v = (d1[is_ab] / (d1[is_ab] - d3[is_ab])).reshape((-1, 1))
         result[is_ab] = a[is_ab] + (v * ab[is_ab])
         remain[is_ab] = False
@@ -680,36 +675,42 @@ def closest_point(triangles, points):
     cp = points - c
     d5 = np.dot(ab * cp, ones)
     d6 = np.dot(ac * cp, ones)
-    is_c = (d6 > -tol.zero) & (d5 <= d6) & remain
-    if any(is_c):
+    is_c = (d6 >= 0.0) & (d5 <= d6) & remain
+    if is_c.any():
         result[is_c] = c[is_c]
         remain[is_c] = False
 
     # check if P in edge region of AC, if so return projection of P onto AC
     vb = (d5 * d2) - (d1 * d6)
-    is_ac = (vb < tol.zero) & (d2 > -tol.zero) & (d6 < tol.zero) & remain
-    if any(is_ac):
+    is_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0) & remain
+    if is_ac.any():
         w = (d2[is_ac] / (d2[is_ac] - d6[is_ac])).reshape((-1, 1))
         result[is_ac] = a[is_ac] + w * ac[is_ac]
         remain[is_ac] = False
 
     # check if P in edge region of BC, if so return projection of P onto BC
     va = (d3 * d6) - (d5 * d4)
-    is_bc = (va < tol.zero) & ((d4 - d3) > -tol.zero) & ((d5 - d6) > -tol.zero) & remain
-    if any(is_bc):
+    is_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0) & remain
+    if is_bc.any():
         d43 = d4[is_bc] - d3[is_bc]
         w = (d43 / (d43 + (d5[is_bc] - d6[is_bc]))).reshape((-1, 1))
         result[is_bc] = b[is_bc] + w * (c[is_bc] - b[is_bc])
         remain[is_bc] = False
 
     # any remaining points must be inside face region
-    if any(remain):
+    if remain.any():
         # point is inside face region
         denom = 1.0 / (va[remain] + vb[remain] + vc[remain])
         v = (vb[remain] * denom).reshape((-1, 1))
         w = (vc[remain] * denom).reshape((-1, 1))
         # compute Q through its barycentric coordinates
-        result[remain] = a[remain] + (ab[remain] * v) + (ac[remain] * w)
+        edge = ab[remain]
+        face = a[remain] + (edge * v) + (ac[remain] * w)
+        # a triangle with no area has no face region so that is only a point
+        # on its line: slide it along AB until the offset is perpendicular,
+        # which it already is for a triangle that has area
+        factor = np.dot(edge * (points[remain] - face), ones) / np.dot(edge**2, ones)
+        result[remain] = face + edge * factor.reshape((-1, 1))
 
     return result
 
